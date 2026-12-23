@@ -25,7 +25,9 @@ awk 'NR != 1 || $1 != "ssh-ed25519" || NF < 2 { exit 1 } { print $1, $2 } END { 
 ssh-keygen -lf "$build/seed/ssh/root"
 git clone --no-local . "$build/seed/workspace"
 git -C "$build/seed/workspace" remote remove origin
-git -C "$build/seed/workspace" tag "workbench/$(git rev-parse HEAD)" HEAD
+rev=$(git rev-parse HEAD)
+test "$rev" = "$(git -C "$build/seed/workspace" rev-parse HEAD)"
+git -C "$build/seed/workspace" tag "workbench/$rev" "$rev" || test "$(git -C "$build/seed/workspace" rev-parse "workbench/$rev")" = "$rev"
 chmod 700 "$build/seed/state" "$build/seed/state/.snapshots"
 sudo chown -R root:root "$build/seed"
 sudo chmod 755 "$build/seed" "$build/seed/ssh"

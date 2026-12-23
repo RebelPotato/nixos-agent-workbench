@@ -55,7 +55,8 @@
       if ! nixos-rebuild test --store-path "$candidate" ||
          ! systemctl is-active --quiet sshd.service ||
          ! systemctl is-active --quiet tailscaled.service ||
-         [ -n "$(systemctl --failed --no-legend --no-pager)" ]; then
+         ! failed=$(systemctl --failed --no-legend --no-pager) ||
+         [ -n "$failed" ]; then
         nixos-rebuild test --store-path "$current"
         exit 1
       fi
