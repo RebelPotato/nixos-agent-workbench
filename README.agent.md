@@ -38,7 +38,7 @@ qemu-img convert -f raw -O vhdx -o subformat=dynamic "$build/data.raw" "$build/d
 echo "$build/data.vhdx"
 ```
 
-Use the same committed revision for both disks. Copy the VHDX files to a new directory on the host, not over existing disks. Only the seed contains instance-specific material. An independent backup should include unpublished Git history, not only a public remote.
+Use the same committed revision for both disks. Copy the VHDX files to a new directory on the host, not over existing disks. Restrict the directory to the owner, Administrators and SYSTEM before attaching the disks. Verify Hyper-V grants the VM access when attaching them. Only the seed contains instance-specific material. An independent backup should include unpublished Git history, not only a public remote.
 
 ## Hyper-V
 
@@ -81,7 +81,7 @@ nixos-version --configuration-revision
 nixos-rebuild list-generations
 ```
 
-Commit edits locally even for a test. After `test`, rebooting the guest returns to the previous boot default. After `boot` or `switch`, select a working generation in GRUB instead. Check `nixos-rebuild list-generations` and persist the verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback` only when the immediately preceding profile generation is the one you want. Rollback does not move Git HEAD, reverse external actions or restore data.
+Commit edits locally even for a test. After `test`, rebooting the guest returns to the previous boot default. After `boot` or `switch`, select a working generation in GRUB instead. Check `nixos-rebuild list-generations` and persist the verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback --no-reexec` only when the immediately preceding profile generation is the one you want. `--no-reexec` uses the installed command instead of fetching a replacement during offline recovery. Rollback does not move Git HEAD, reverse external actions or restore data.
 
 Before incompatible migrations, stop all writers and use `snapper -c state create --description 'before migration' --print-number`. Inspect `/data/state/.snapshots/NUMBER/snapshot` before explicitly restoring files with the app stopped. Keep database, WAL and sidecars together. Prevent older binaries starting automatically against incompatible data.
 
