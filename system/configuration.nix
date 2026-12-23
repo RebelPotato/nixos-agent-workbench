@@ -13,7 +13,7 @@
   networking.useDHCP = true;
   time.timeZone = "Asia/Shanghai";
   zramSwap.enable = true;
-  services.journald.extraConfig = "SystemMaxUse=100M";
+  services.journald.settings.Journal.SystemMaxUse = "100M";
 
   # Keep the operator's public key on the persistent volume, not in the flake.
   services.openssh = {
