@@ -1,0 +1,69 @@
+{ pkgs, ... }:
+let
+  state = "/data/state";
+  snapshot = "/data/.backup-state";
+  subvolume = "${pkgs.btrfs-progs}/bin/btrfs subvolume";
+in
+{
+  # A missing second disk must not silently redirect writes onto the system disk.
+  fileSystems."/data" = {
+    device = "/dev/disk/by-label/workbench-data";
+    fsType = "btrfs";
+    options = [
+      "compress=zstd"
+      "noatime"
+    ];
+  };
+  services.fstrim.enable = true;
+
+  # Only mutable application data needs timeline snapshots. Git owns source history.
+  systemd.tmpfiles.rules = [
+    "v ${state} 0700 root root -"
+    "v ${state}/.snapshots 0700 root root -"
+  ];
+  services.snapper.configs.state = {
+    SUBVOLUME = state;
+    TIMELINE_CREATE = true;
+    TIMELINE_CLEANUP = true;
+    TIMELINE_LIMIT_HOURLY = 12;
+    TIMELINE_LIMIT_DAILY = 7;
+    TIMELINE_LIMIT_WEEKLY = 4;
+    TIMELINE_LIMIT_MONTHLY = 0;
+    TIMELINE_LIMIT_QUARTERLY = 0;
+    TIMELINE_LIMIT_YEARLY = 0;
+  };
+
+  # Back up a fixed point in time, not a changing set of database and WAL files.
+  services.restic.backups.workbench = {
+    repositoryFile = "/etc/secrets/restic-repository";
+    passwordFile = "/etc/secrets/restic-password";
+    paths = [
+      "/data/workspace"
+      snapshot
+    ];
+    backupPrepareCommand = ''
+      set -eu
+      test -d /data/workspace/.git
+      test ! -e ${snapshot}
+      ${subvolume} show ${state} >/dev/null
+      ${subvolume} snapshot -r ${state} ${snapshot}
+    '';
+    backupCleanupCommand = ''
+      if [ -d ${snapshot} ]; then
+        ${subvolume} delete ${snapshot}
+      fi
+    '';
+    timerConfig = {
+      OnCalendar = "daily";
+      Persistent = true;
+    };
+    pruneOpts = [
+      "--keep-daily 7"
+      "--keep-weekly 4"
+    ];
+  };
+  systemd.services.restic-backups-workbench.unitConfig = {
+    RequiresMountsFor = "/data";
+    ConditionPathExists = "/etc/secrets/restic-repository";
+  };
+}

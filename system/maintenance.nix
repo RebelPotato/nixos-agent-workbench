@@ -1,0 +1,48 @@
+{ config, pkgs, ... }:
+{
+  nix.gc = {
+    automatic = true;
+    dates = "weekly";
+    options = "--delete-older-than 30d";
+  };
+
+  # Update the revision actually running, never an agent's unfinished working tree.
+  # Enable only after the first SSH login and a successful off-guest backup.
+  systemd.services.workbench-upgrade = {
+    startAt = "Sun 04:00";
+    restartIfChanged = false;
+    unitConfig = {
+      RequiresMountsFor = "/data";
+      ConditionPathExists = "/etc/workbench-auto-upgrade";
+    };
+    serviceConfig = {
+      Type = "oneshot";
+      PrivateTmp = true;
+    };
+    path = [
+      pkgs.gitMinimal
+      config.nix.package
+      config.system.build.nixos-rebuild
+    ];
+    environment.HOME = "/root";
+    script = ''
+      set -eu
+      repo=/data/workspace
+      current=$(readlink -f /run/current-system)
+      test "$current" = "$(readlink -f /nix/var/nix/profiles/system)"
+      revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
+      tmp=$(mktemp -d)
+      git clone -q --no-checkout --no-local "$repo" "$tmp"
+      cd "$tmp"
+      git checkout -q --detach "$revision"
+      nix flake update nixpkgs
+      if git diff --quiet -- flake.lock; then exit 0; fi
+      git -c user.name=workbench -c user.email=workbench@localhost commit -m 'chore: refresh nixpkgs' -- flake.lock
+      next=$(git rev-parse HEAD)
+      nixos-rebuild build --flake .#agent-workbench --no-write-lock-file
+      test "$current" = "$(readlink -f /run/current-system)"
+      git -C "$repo" fetch "$tmp" "HEAD:refs/tags/workbench/$next"
+      nixos-rebuild switch --flake .#agent-workbench --no-write-lock-file
+    '';
+  };
+}

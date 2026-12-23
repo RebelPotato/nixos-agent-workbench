@@ -1,0 +1,13 @@
+.pi/
+/result*
+*.vhdx
+*.vhd
+*.iso
+*.raw
+*.bundle
+.env
+.env.*
+secrets/
+secrets.json
+*.key
+*.pem
