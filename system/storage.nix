@@ -70,9 +70,9 @@ in
       "--keep-weekly 4"
     ];
   };
-  systemd.services.restic-backups-workbench.unitConfig = {
-    Requires = "workbench-state.service";
-    After = "workbench-state.service";
-    ConditionPathExists = "/etc/secrets/restic-repository";
+  systemd.services.restic-backups-workbench = {
+    requires = [ "workbench-state.service" ];
+    after = [ "workbench-state.service" ];
+    unitConfig.ConditionPathExists = "/etc/secrets/restic-repository";
   };
 }
