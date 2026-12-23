@@ -21,15 +21,22 @@
     };
     path = [
       pkgs.gitMinimal
+      pkgs.util-linux
+      pkgs.systemd
       config.nix.package
       config.system.build.nixos-rebuild
     ];
     environment.HOME = "/root";
     script = ''
       set -eu
+      exec 9>/run/workbench-deploy.lock
+      flock -n 9
       repo=/data/workspace
       current=$(readlink -f /run/current-system)
-      test "$current" = "$(readlink -f /nix/var/nix/profiles/system)"
+      profile=/nix/var/nix/profiles/system
+      test "$current" = "$(readlink -f "$profile")"
+      # Leave headroom for the build on the small system disk.
+      test "$(df --output=avail -BM /nix/store | tail -1 | tr -d M)" -gt 4096
       revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
       tmp=$(mktemp -d)
       git clone -q --no-checkout --no-local "$repo" "$tmp"
@@ -39,10 +46,20 @@
       if git diff --quiet -- flake.lock; then exit 0; fi
       git -c user.name=workbench -c user.email=workbench@localhost commit -m 'chore: refresh nixpkgs' -- flake.lock
       next=$(git rev-parse HEAD)
-      nixos-rebuild build --flake .#agent-workbench --no-write-lock-file
+      nix build --no-update-lock-file .#nixosConfigurations.agent-workbench.config.system.build.toplevel
+      candidate=$(readlink -f result)
       test "$current" = "$(readlink -f /run/current-system)"
+      test "$current" = "$(readlink -f "$profile")"
       git -C "$repo" fetch "$tmp" "HEAD:refs/tags/workbench/$next"
-      nixos-rebuild switch --flake .#agent-workbench --no-write-lock-file
+      # Keep the old boot default until this exact closure has passed local checks.
+      if ! nixos-rebuild test --store-path "$candidate" ||
+         ! systemctl is-active --quiet sshd.service ||
+         ! systemctl is-active --quiet tailscaled.service ||
+         [ -n "$(systemctl --failed --no-legend --no-pager)" ]; then
+        nixos-rebuild test --store-path "$current"
+        exit 1
+      fi
+      nixos-rebuild boot --store-path "$candidate"
     '';
   };
 }

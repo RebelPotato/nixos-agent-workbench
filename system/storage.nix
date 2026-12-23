@@ -16,11 +16,19 @@ in
   };
   services.fstrim.enable = true;
 
-  # Only mutable application data needs timeline snapshots. Git owns source history.
-  systemd.tmpfiles.rules = [
-    "v ${state} 0700 root root -"
-    "v ${state}/.snapshots 0700 root root -"
-  ];
+  # The data image contains both subvolumes. Fail visibly on a misprovisioned disk.
+  systemd.services.workbench-state = {
+    wantedBy = [ "multi-user.target" ];
+    unitConfig.RequiresMountsFor = "/data";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+    };
+    script = ''
+      ${subvolume} show ${state} >/dev/null
+      ${subvolume} show ${state}/.snapshots >/dev/null
+    '';
+  };
   services.snapper.configs.state = {
     SUBVOLUME = state;
     TIMELINE_CREATE = true;
@@ -45,11 +53,11 @@ in
       set -eu
       test -d /data/workspace/.git
       test ! -e ${snapshot}
-      ${subvolume} show ${state} >/dev/null
       ${subvolume} snapshot -r ${state} ${snapshot}
+      touch "$RUNTIME_DIRECTORY/created"
     '';
     backupCleanupCommand = ''
-      if [ -d ${snapshot} ]; then
+      if [ -f "$RUNTIME_DIRECTORY/created" ]; then
         ${subvolume} delete ${snapshot}
       fi
     '';
@@ -63,7 +71,8 @@ in
     ];
   };
   systemd.services.restic-backups-workbench.unitConfig = {
-    RequiresMountsFor = "/data";
+    Requires = "workbench-state.service";
+    After = "workbench-state.service";
     ConditionPathExists = "/etc/secrets/restic-repository";
   };
 }

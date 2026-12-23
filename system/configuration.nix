@@ -25,8 +25,18 @@
       KbdInteractiveAuthentication = false;
     };
   };
+  # Hyper-V's console is the independent channel for verifying the first SSH login.
+  systemd.services.workbench-fingerprint = {
+    wantedBy = [ "multi-user.target" ];
+    after = [ "sshd-keygen.service" ];
+    before = [ "getty@tty1.service" ];
+    serviceConfig.Type = "oneshot";
+    script = ''
+      install -d /run/issue.d
+      ${pkgs.openssh}/bin/ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub > /run/issue.d/workbench.issue
+    '';
+  };
   services.tailscale.enable = true;
-  networking.firewall.trustedInterfaces = [ "tailscale0" ];
 
   nix.settings = {
     experimental-features = [

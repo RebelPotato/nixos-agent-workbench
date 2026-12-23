@@ -1,0 +1,94 @@
+# NixOS agent workbench
+
+One Hyper-V guest for developing one persistent application. Git describes the whole system. A NixOS generation selects the running code, not the contents of the data disk. There is no agent, process supervisor beyond systemd, or model credential in the image.
+
+## Build on x86_64 Linux
+
+Use a clean Git clone with flakes enabled and a Nix builder with KVM. `nix build` makes **only** a fresh 16 GiB dynamic system VHDX (EFI and ext4) with the upstream Hyper-V image module. It never partitions disks on the target. This replaces a destructive installation step such as disko. Keep an official minimal NixOS ISO for emergency repairs. The ISO alone is not an offline copy of this system.
+
+```sh
+nix flake check --no-build --no-update-lock-file
+nix build --no-update-lock-file
+ls -lh result/*.vhdx
+```
+
+### First installation only: create the data disk
+
+On the builder, use `nix develop` for Git, Btrfs tools and qemu-img. Set `PUBKEY` to your **public** SSH key. Work on a Linux filesystem, not a Windows mount, to preserve file ownership. Root access to the guest is equivalent to permission to deploy its operating system. Keep this disk private.
+
+```sh
+set -eu
+build=$(mktemp -d)
+mkdir -p "$build/seed/ssh" "$build/seed/state/.snapshots"
+# Accept a single Ed25519 public key. Do not copy comments or private key files.
+awk 'NR != 1 || $1 != "ssh-ed25519" || NF < 2 { exit 1 } { print $1, $2 } END { if (NR != 1) exit 1 }' "$PUBKEY" > "$build/seed/ssh/root"
+ssh-keygen -lf "$build/seed/ssh/root"
+git clone --no-local . "$build/seed/workspace"
+git -C "$build/seed/workspace" remote remove origin
+git -C "$build/seed/workspace" tag "workbench/$(git rev-parse HEAD)" HEAD
+chmod 700 "$build/seed/state" "$build/seed/state/.snapshots"
+sudo chown -R root:root "$build/seed"
+sudo chmod 755 "$build/seed" "$build/seed/ssh"
+sudo chmod 600 "$build/seed/ssh/root"
+truncate -s 8G "$build/data.raw"
+sudo "$(command -v mkfs.btrfs)" -L workbench-data --subvol rw:state --subvol rw:state/.snapshots -r "$build/seed" "$build/data.raw"
+qemu-img convert -f raw -O vhdx -o subformat=dynamic "$build/data.raw" "$build/data.vhdx"
+echo "$build/data.vhdx"
+```
+
+Use the same committed revision for both disks. Copy the VHDX files to a new directory on the host, not over existing disks. Only the seed contains instance-specific material. An independent backup should include unpublished Git history, not only a public remote.
+
+## Hyper-V
+
+Enable Hyper-V in a maintenance window. Existing gateway interfaces and Internet Connection Sharing must not be rebound to an external switch. Use the internal Default Switch if available, after checking that its subnet does not conflict with the host LAN. The following is for a new VM on an elevated PowerShell prompt, with both files already staged:
+
+```powershell
+$name = 'agent-workbench'
+$dir = 'D:\agent-workbench'
+New-VM -Name $name -Generation 2 -MemoryStartupBytes 2GB -VHDPath "$dir\system.vhdx" -SwitchName 'Default Switch' -Path $dir
+Set-VM -Name $name -ProcessorCount 2 -AutomaticCheckpointsEnabled $false -AutomaticStartAction Start -AutomaticStopAction ShutDown
+Set-VMFirmware -VMName $name -EnableSecureBoot Off
+Add-VMHardDiskDrive -VMName $name -Path "$dir\data.vhdx"
+Start-VM $name
+Get-VMNetworkAdapter $name | Select-Object -ExpandProperty IPAddresses
+```
+
+Connect from the host or forward via the host SSH jump. Compare the Ed25519 fingerprint with the one printed above the login prompt in Hyper-V VMConnect. In the guest run `tailscale up --hostname=agent-workbench` and approve its dedicated identity. Use `ssh root@agent-workbench` from the laptop once the tailnet allows SSH. Check `findmnt /data`, `btrfs subvolume list /data`, `snapper -c state list`, `systemctl --failed` and `nixos-version --configuration-revision` before relying on this installation.
+
+## Deploy and undo
+
+Keep the working repository in `/data/workspace`, application data in `/data/state` and instance secrets outside Git in `/etc/secrets` (root-only, keep an independent copy). Do not include secrets in flake inputs. Deploy application binaries from the Nix store, not from the editable checkout. A service depending on state must require the `/data` mount.
+
+Run in a fresh root shell. Stop after the test and verify a second SSH connection. Only promote if it works.
+
+```sh
+set -eu
+exec 9>/run/workbench-deploy.lock
+flock -n 9
+cd /data/workspace
+test -z "$(git status --porcelain)"
+rev=$(git rev-parse HEAD)
+git tag "workbench/$rev" "$rev" || test "$(git rev-parse "workbench/$rev")" = "$rev"
+nix build --no-update-lock-file "git+file:///data/workspace?rev=$rev#nixosConfigurations.agent-workbench.config.system.build.toplevel"
+candidate=$(readlink -f result)
+nixos-rebuild test --store-path "$candidate"
+# Verify SSH, systemctl --failed, and affected services before continuing.
+nixos-rebuild boot --store-path "$candidate"
+exec 9>&-
+nixos-version --configuration-revision
+nixos-rebuild list-generations
+```
+
+Commit edits locally even for a test. After `test`, rebooting the guest returns to the previous boot default. After `boot` or `switch`, select a working generation in GRUB instead. Check `nixos-rebuild list-generations` and persist the verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback` only when the immediately preceding profile generation is the one you want. Rollback does not move Git HEAD, reverse external actions or restore data.
+
+Before incompatible migrations, stop all writers and use `snapper -c state create --description 'before migration' --print-number`. Inspect `/data/state/.snapshots/NUMBER/snapshot` before explicitly restoring files with the app stopped. Keep database, WAL and sidecars together. Prevent older binaries starting automatically against incompatible data.
+
+## Backup and maintenance
+
+Provision a dedicated restricted SFTP destination backed by `D:\agent-workbench\backups` on Windows, not an administrator login. Configure the corresponding root SSH alias, pinned host key and private key outside Git. Put the restic repository URL (e.g. `sftp:backup:/repository`, relative to the server's SFTP layout) in `/etc/secrets/restic-repository` and its password in `/etc/secrets/restic-password`. Initialize once with `restic-workbench init`. Run `systemctl start restic-backups-workbench` and `restic-workbench snapshots`. Verify a restore into an empty scratch directory before relying on the timer. The repository password must survive loss of the VM.
+
+Daily backups include the working Git clone and a read-only snapshot of state. The two paths are not atomic together. Local Snapper snapshots are not backups. Host storage protects against loss of the VHDX, not physical disk loss. Monitor both guest and host free space; retention is not a byte quota.
+
+After verifying recovery, `touch /etc/workbench-auto-upgrade` opts into weekly updates. The job clones the deployed revision separately, updates only `nixpkgs`, commits locally and retains a `workbench/<commit>` tag in the workspace before activation. It never pushes. It tries the built closure and checks local services before changing the boot default. This cannot prove remote reachability or application correctness. Reconcile the active revision into your development branch before deploying more edits. Remove the marker to suspend upgrades. Leave kernel reboots to the operator.
+
+To reinstall, power off, preserve both disks and replace **only** the system disk with a newly built image. Keep the original data disk attached. Reprovision secrets and backup access, verify new SSH host keys and re-enroll Tailscale. If the data disk is damaged, preserve it and seed a fresh one including your public key. The backup does not contain /data/ssh/root. Boot a workbench without the application; keep writers, automatic updates and backup timers stopped. Reprovision credentials, then use `restic-workbench restore ID --target /scratch` with adequate space. Replace the seed workspace with `/scratch/data/workspace` including its .git directory, do not merge them. Copy the contents of `/scratch/data/.backup-state` (except .snapshots) into the empty `/data/state` subvolume, preserving permissions. Verify the Git revision, database compatibility and restored files before starting services. If a crash left /data/.backup-state on the live disk, inspect and explicitly remove that old snapshot before the next backup.
