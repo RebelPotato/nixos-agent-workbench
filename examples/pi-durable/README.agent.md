@@ -6,16 +6,18 @@ Build from the repository root on x86_64 Linux:
 
 ```sh
 nix build --impure --expr 'let wb = builtins.getFlake (toString ./.); in import ./examples/pi-durable { pkgs = wb.inputs.nixpkgs.legacyPackages.x86_64-linux; }'
-agent=$PWD/result/bin/pi-example
 ```
 
 Run in a private state directory outside the checkout. Point `SUB2API_BASE_URL` at the provider's API base including `/v1`. Supply a dedicated key through systemd `LoadCredential=sub2api-key:/etc/secrets/sub2api-key` or set `CREDENTIALS_DIRECTORY` to an existing private directory containing `sub2api-key`. Use TLS or an appropriate private transport. Do not put credentials in Nix expressions or arguments.
 
-To try it without the earlier versions, simulate their handoff in a fresh directory with the SQLite CLI:
+To try it without the earlier versions, start from the repository root and simulate their handoff in a fresh directory with the SQLite CLI:
 
 ```sh
+set -eu
+agent=$PWD/result/bin/pi-example
 umask 077
-cd "$(mktemp -d)"
+state=$(mktemp -d)
+cd "$state"
 sqlite3 handoff.sqlite <<'SQL'
 CREATE TABLE handoff(version INTEGER PRIMARY KEY, marker TEXT NOT NULL);
 INSERT INTO handoff VALUES (1, hex(randomblob(8))), (2, hex(randomblob(8)));
