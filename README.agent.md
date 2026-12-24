@@ -61,27 +61,20 @@ Connect from the host or forward via the host SSH jump. Compare the Ed25519 fing
 
 Keep the working repository in `/data/workspace`, application data in `/data/state` and instance secrets outside Git in `/etc/secrets` (root-only, keep an independent copy). Do not include secrets in flake inputs. Deploy application binaries from the Nix store, not from the editable checkout. A service depending on state must require the `/data` mount.
 
-Run in a fresh root shell. Stop after the test and verify a second SSH connection. Only promote if it works.
+As root in the guest, commit the change locally and run:
 
 ```sh
-set -eu
-exec 9>/run/workbench-deploy.lock
-flock -n 9
-cd /data/workspace
-test -z "$(git status --porcelain)"
-rev=$(git rev-parse HEAD)
-git tag "workbench/$rev" "$rev" || test "$(git rev-parse "workbench/$rev")" = "$rev"
-nix build --no-update-lock-file "git+file:///data/workspace?rev=$rev#nixosConfigurations.agent-workbench.config.system.build.toplevel"
-candidate=$(readlink -f result)
-nixos-rebuild test --store-path "$candidate"
-# Verify SSH, systemctl --failed, and affected services before continuing.
-nixos-rebuild boot --store-path "$candidate"
-exec 9>&-
+deploy                          # or deploy --offline with a warm Nix store
+journalctl -u workbench-deploy  # also works after the caller is replaced
 nixos-version --configuration-revision
 nixos-rebuild list-generations
 ```
 
-Commit edits locally even for a test. After `test`, rebooting the guest returns to the previous boot default. After `boot` or `switch`, select a working generation in GRUB instead. Check `nixos-rebuild list-generations` and persist the verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback --no-reexec` only when the immediately preceding profile generation is the one you want. `--no-reexec` uses the installed command instead of fetching a replacement during offline recovery. Rollback does not move Git HEAD, reverse external actions or restore data.
+`deploy` always uses the clean HEAD of `/data/workspace`, regardless of the caller's directory. A transient systemd service takes the deployment lock, builds that exact commit with the locked inputs, tags it as `workbench/<commit>` and activates the result temporarily. It promotes that same store path to the boot default only if the revision matches, SSH and Tailscale services are active, and no systemd units have failed. On failure it attempts to restore the previous system. These are local checks, not a remote connectivity or application readiness test. Check a second SSH connection after networking changes.
+
+The command waits, but replacing the calling application interrupts its wait. On restart, compare the active revision **and** `readlink -f /run/current-system` with the expected commit and `readlink -f /nix/var/nix/profiles/system` respectively. Check the journal before retrying. Do not wait for deployment completion in a service startup hook that blocks activation.
+
+If testing left the running system different from the boot profile, resolve that difference before another deployment. Reboot to return to the boot default, or choose a known-good generation in GRUB. Persist a verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback --no-reexec` only when the immediately preceding profile generation is the one you want. Rollback does not move Git HEAD, reverse external actions or restore data.
 
 Before incompatible migrations, stop all writers and use `snapper -c state create --description 'before migration' --print-number`. Inspect `/data/state/.snapshots/NUMBER/snapshot` before explicitly restoring files with the app stopped. Keep database, WAL and sidecars together. Prevent older binaries starting automatically against incompatible data.
 
@@ -91,6 +84,6 @@ Provision a dedicated restricted SFTP destination backed by `D:\agent-workbench\
 
 Daily backups include the working Git clone and a read-only snapshot of state. The two paths are not atomic together. Local Snapper snapshots are not backups. Host storage protects against loss of the VHDX, not physical disk loss. Monitor both guest and host free space; retention is not a byte quota.
 
-After verifying recovery, `touch /etc/workbench-auto-upgrade` opts into weekly updates. The job clones the deployed revision separately, updates only `nixpkgs`, commits locally and retains a `workbench/<commit>` tag in the workspace before activation. It never pushes. It tries the built closure and checks local services before changing the boot default. This cannot prove remote reachability or application correctness. Reconcile the active revision into your development branch before deploying more edits. Remove the marker to suspend upgrades. Leave kernel reboots to the operator.
+After verifying recovery, `touch /etc/workbench-auto-upgrade` opts into weekly updates. The job clones the deployed revision separately, updates only `nixpkgs`, commits locally and uses the same locked deployment worker as `deploy`. It never pushes. Reconcile the active revision into your development branch before deploying more edits. Remove the marker to suspend upgrades. Leave kernel reboots to the operator.
 
 To reinstall, power off, preserve both disks and replace **only** the system disk with a newly built image. Keep the original data disk attached. Reprovision secrets and backup access, verify new SSH host keys and re-enroll Tailscale. If the data disk is damaged, preserve it and seed a fresh one including your public key. The backup does not contain /data/ssh/root. Boot a workbench without the application; keep writers, automatic updates and backup timers stopped. Reprovision credentials, then use `restic-workbench restore ID --target /scratch` with adequate space. Replace the seed workspace with `/scratch/data/workspace` including its .git directory, do not merge them. Copy the contents of `/scratch/data/.backup-state` (except .snapshots) into the empty `/data/state` subvolume, preserving permissions. Verify the Git revision, database compatibility and restored files before starting services. If a crash left /data/.backup-state on the live disk, inspect and explicitly remove that old snapshot before the next backup.

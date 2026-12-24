@@ -1,13 +1,105 @@
 { config, pkgs, ... }:
+let
+  repo = "/data/workspace";
+  # Both entry points run in their own systemd unit with a private /tmp. Keep
+  # the build link in /run so the Nix daemon can see it during activation.
+  worker = pkgs.writeShellApplication {
+    name = "workbench-activate";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.gitMinimal
+      pkgs.util-linux
+      pkgs.systemd
+      config.nix.package
+      config.system.build.nixos-rebuild
+    ];
+    text = ''
+      die() { echo "$*" >&2; exit 1; }
+      export HOME=/root
+      exec 9>/run/workbench-deploy.lock
+      flock -n 9 || die "Another deployment is in progress"
+      cd ${repo}
+      current=$(readlink -f /run/current-system)
+      profile=/nix/var/nix/profiles/system
+      check_base() {
+        [[ $(readlink -f /run/current-system) == "$current" && $(readlink -f "$profile") == "$current" ]] ||
+          die "Running system and boot profile must stay at $current"
+      }
+      check_base
+      available=$(df --output=avail -BM /nix/store | tail -1 | tr -d M)
+      (( available > 4096 )) || die "Need over 4 GiB free on the system disk"
+
+      if [[ ''${1:-} == --upgrade ]]; then
+        shift
+        # Updating from the active revision leaves unpublished work untouched.
+        revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
+        tmp=$(mktemp -d)
+        git clone -q --no-checkout --no-local ${repo} "$tmp"
+        cd "$tmp"
+        git checkout -q --detach "$revision"
+        nix flake update nixpkgs
+        if git diff --quiet -- flake.lock; then exit 0; fi
+        git -c user.name=workbench -c user.email=workbench@localhost commit -m 'chore: refresh nixpkgs' -- flake.lock
+      fi
+
+      changes=$(git status --porcelain --untracked-files=normal)
+      [[ -z $changes ]] || die "Commit or stash workspace changes before deploying"
+      rev=$(git rev-parse HEAD)
+      tag=refs/tags/workbench/$rev
+      result=/run/workbench-deploy-result
+      trap 'rm -f -- "$result"' EXIT
+      echo "Building $rev"
+      nix build "$@" --no-update-lock-file --out-link "$result" \
+        "git+file://$PWD?rev=$rev#nixosConfigurations.agent-workbench.config.system.build.toplevel"
+      candidate=$(readlink -f "$result")
+      check_base
+      # Fetching the exact commit also pins it when the source is a temporary clone.
+      git -C ${repo} fetch --no-tags --no-write-fetch-head "$PWD" "$rev:$tag"
+
+      if ! nixos-rebuild test --store-path "$candidate" ||
+         [[ $(readlink -f /run/current-system) != "$candidate" ]] ||
+         [[ $(/run/current-system/sw/bin/nixos-version --configuration-revision) != "$rev" ]] ||
+         ! systemctl is-active --quiet sshd.service ||
+         ! systemctl is-active --quiet tailscaled.service ||
+         ! failed=$(systemctl --failed --no-legend --no-pager) ||
+         [[ -n $failed ]]; then
+        echo "Activation failed; reactivating $current" >&2
+        nixos-rebuild test --store-path "$current"
+        exit 1
+      fi
+      # Boot can change the system profile before failing to install the bootloader.
+      if ! nixos-rebuild boot --store-path "$candidate"; then
+        echo "Promotion failed; restoring $current and its boot entry" >&2
+        nixos-rebuild switch --store-path "$current"
+        exit 1
+      fi
+      echo "Deployed $rev"
+    '';
+  };
+
+  deploy = pkgs.writeShellApplication {
+    name = "deploy";
+    runtimeInputs = [ pkgs.systemd ];
+    text = ''
+      if (( $# > 1 )) || [[ $# == 1 && $1 != --offline ]]; then
+        echo 'Usage: deploy [--offline]' >&2
+        exit 2
+      fi
+      # Only the waiting client belongs to the service being replaced.
+      exec systemd-run --wait --collect --unit=workbench-deploy \
+        --property=PrivateTmp=yes --property=RequiresMountsFor=/data \
+        ${pkgs.lib.getExe worker} "$@"
+    '';
+  };
+in
 {
+  environment.systemPackages = [ deploy ];
   nix.gc = {
     automatic = true;
     dates = "weekly";
     options = "--delete-older-than 30d";
   };
 
-  # Update the revision actually running, never an agent's unfinished working tree.
-  # Enable only after the first SSH login and a successful off-guest backup.
   systemd.services.workbench-upgrade = {
     startAt = "Sun 04:00";
     restartIfChanged = false;
@@ -18,49 +110,7 @@
     serviceConfig = {
       Type = "oneshot";
       PrivateTmp = true;
+      ExecStart = "${pkgs.lib.getExe worker} --upgrade";
     };
-    path = [
-      pkgs.gitMinimal
-      pkgs.util-linux
-      pkgs.systemd
-      config.nix.package
-      config.system.build.nixos-rebuild
-    ];
-    environment.HOME = "/root";
-    script = ''
-      set -eu
-      exec 9>/run/workbench-deploy.lock
-      flock -n 9
-      repo=/data/workspace
-      current=$(readlink -f /run/current-system)
-      profile=/nix/var/nix/profiles/system
-      test "$current" = "$(readlink -f "$profile")"
-      # Leave headroom for the build on the small system disk.
-      test "$(df --output=avail -BM /nix/store | tail -1 | tr -d M)" -gt 4096
-      revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
-      tmp=$(mktemp -d)
-      git clone -q --no-checkout --no-local "$repo" "$tmp"
-      cd "$tmp"
-      git checkout -q --detach "$revision"
-      nix flake update nixpkgs
-      if git diff --quiet -- flake.lock; then exit 0; fi
-      git -c user.name=workbench -c user.email=workbench@localhost commit -m 'chore: refresh nixpkgs' -- flake.lock
-      next=$(git rev-parse HEAD)
-      nix build --no-update-lock-file .#nixosConfigurations.agent-workbench.config.system.build.toplevel
-      candidate=$(readlink -f result)
-      test "$current" = "$(readlink -f /run/current-system)"
-      test "$current" = "$(readlink -f "$profile")"
-      git -C "$repo" fetch "$tmp" "HEAD:refs/tags/workbench/$next"
-      # Keep the old boot default until this exact closure has passed local checks.
-      if ! nixos-rebuild test --store-path "$candidate" ||
-         ! systemctl is-active --quiet sshd.service ||
-         ! systemctl is-active --quiet tailscaled.service ||
-         ! failed=$(systemctl --failed --no-legend --no-pager) ||
-         [ -n "$failed" ]; then
-        nixos-rebuild test --store-path "$current"
-        exit 1
-      fi
-      nixos-rebuild boot --store-path "$candidate"
-    '';
   };
 }
