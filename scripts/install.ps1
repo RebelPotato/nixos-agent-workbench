@@ -1,13 +1,15 @@
 # Run on the Windows host after copying a fresh build-images.sh output directory.
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, PositionalBinding = $false)]
 param(
-    [string] $Directory = 'D:\agent-workbench',
-    [string] $SwitchName = 'Default Switch'
+    [Parameter(Mandatory)] [ValidateNotNullOrEmpty()] [string] $Name,
+    [Parameter(Mandatory)] [ValidateNotNullOrEmpty()] [string] $Directory,
+    [Parameter(Mandatory)] [ValidateNotNullOrEmpty()] [string] $SwitchName,
+    [Parameter(Mandatory)] [ValidateRange(1, 2048)] [int] $ProcessorCount,
+    [Parameter(Mandatory)] [ValidateRange(32, 2147483647)] [int] $MemoryMiB
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$name = 'agent-workbench'
 $dir = (Resolve-Path -LiteralPath $Directory).ProviderPath
 $manifest = Get-Content -LiteralPath (Join-Path $dir 'SHA256SUMS')
 foreach ($file in 'system.vhdx', 'data.vhdx') {
@@ -16,10 +18,10 @@ foreach ($file in 'system.vhdx', 'data.vhdx') {
     if ($manifest -notcontains "$hash  $file") { throw "Checksum mismatch or missing entry for $file" }
     Write-Host "Verified $file"
 }
-if (-not $PSCmdlet.ShouldProcess($dir, "Create and start Hyper-V VM $name")) { return }
+if (-not $PSCmdlet.ShouldProcess($dir, "Create and start Hyper-V VM $Name on $SwitchName ($ProcessorCount CPUs, $MemoryMiB MiB)")) { return }
 
 # Do not enable Windows features, change gateway networking, or replace an existing VM.
-if (Get-VM | Where-Object Name -EQ $name) { throw "VM $name already exists" }
+if (Get-VM | Where-Object Name -EQ $Name) { throw "VM $Name already exists" }
 $switch = Get-VMSwitch | Where-Object Name -EQ $SwitchName
 if (-not $switch -or $switch.SwitchType -ne 'Internal') { throw 'Choose an existing internal switch with DHCP and NAT' }
 $system = Join-Path $dir 'system.vhdx'
@@ -29,10 +31,10 @@ foreach ($disk in $system, $data) {
     (Get-Item -LiteralPath $disk).IsReadOnly = $false
 }
 
-$vm = New-VM -Name $name -Generation 2 -MemoryStartupBytes 2GB -VHDPath $system -SwitchName $SwitchName -Path $dir
-Set-VM -VM $vm -ProcessorCount 2 -AutomaticCheckpointsEnabled $false -AutomaticStartAction Start -AutomaticStopAction ShutDown
+$vm = New-VM -Name $Name -Generation 2 -MemoryStartupBytes ($MemoryMiB * 1MB) -VHDPath $system -SwitchName $SwitchName -Path $dir
+Set-VM -VM $vm -ProcessorCount $ProcessorCount -AutomaticCheckpointsEnabled $false -AutomaticStartAction Start -AutomaticStopAction ShutDown
 Set-VMFirmware -VM $vm -EnableSecureBoot Off
 Add-VMHardDiskDrive -VM $vm -Path $data
 Start-VM -VM $vm
-Write-Host "Once booted: Get-VMNetworkAdapter -VMName $name | Select-Object -ExpandProperty IPAddresses"
+Write-Host "Once booted: Get-VMNetworkAdapter -VMName $Name | Select-Object -ExpandProperty IPAddresses"
 Write-Host 'Check the SSH host fingerprint in VMConnect before login.'

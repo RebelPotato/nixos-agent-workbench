@@ -16,16 +16,23 @@ This creates system.vhdx, data.vhdx, REVISION and SHA256SUMS. The data disk cont
 
 ## Hyper-V
 
-Enable Hyper-V in a maintenance window. Keep the host's existing gateway interfaces and Internet Connection Sharing intact. Use an internal switch with DHCP and NAT, e.g. the Default Switch after checking its subnet. Create a private directory on the Windows host (default `D:\agent-workbench`) restricted to the owner, Administrators and SYSTEM. Copy the contents of the first-install directory and `scripts/install.ps1` there over a trusted channel. Do not copy over a running installation.
+Enable Hyper-V in a maintenance window. Keep the host's existing gateway interfaces and Internet Connection Sharing intact. Use an internal switch with DHCP and NAT, e.g. the Default Switch after checking its subnet. Create a private directory on the Windows host (for example `D:\agent-workbench`) restricted to the owner, Administrators and SYSTEM. Copy the contents of the first-install directory and `scripts/install.ps1` there over a trusted channel. Do not copy over a running installation.
 
 From that directory in elevated Windows PowerShell:
 
 ```powershell
-.\install.ps1 -Directory $PWD -WhatIf  # verify both checksums without creating a VM
-.\install.ps1 -Directory $PWD          # optionally specify -SwitchName
+$install = @{
+    Name = 'agent-workbench'
+    Directory = 'D:\agent-workbench'
+    SwitchName = 'Default Switch'
+    ProcessorCount = 2
+    MemoryMiB = 2048
+}
+.\install.ps1 @install -WhatIf  # verify checksums and review target, no VM changes
+.\install.ps1 @install
 ```
 
-The script only creates a new VM. If setup stops partway through, inspect it in Hyper-V Manager before proceeding. It never removes a VM or enables Windows features. For OS-only recovery, attach the replacement system disk manually with the VM stopped.
+All five named parameters are required; the values above are examples. The script only creates a new VM. If setup stops partway through, inspect it in Hyper-V Manager before proceeding. It never removes a VM or enables Windows features. For OS-only recovery, attach the replacement system disk manually with the VM stopped.
 
 Connect from the host or forward via the host SSH jump. Compare the Ed25519 fingerprint with the one printed above the login prompt in Hyper-V VMConnect. In the guest run `tailscale up --hostname=agent-workbench` and approve its dedicated identity. Use `ssh root@agent-workbench` from the laptop once the tailnet allows SSH. Check `findmnt /data`, `btrfs subvolume list /data`, `snapper -c state list`, `systemctl --failed` and `nixos-version --configuration-revision` before relying on this installation.
 
