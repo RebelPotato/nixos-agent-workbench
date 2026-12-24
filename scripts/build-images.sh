@@ -2,6 +2,7 @@
 # Run in the workbench's nix develop shell. No target disks are opened here.
 set -euo pipefail
 umask 077
+unset CDPATH
 
 if (( $# < 1 || $# > 2 )); then
     echo 'Usage: build-images.sh NEW_DIRECTORY [ED25519_PUBLIC_KEY]' >&2

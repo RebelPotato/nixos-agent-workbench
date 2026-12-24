@@ -26,37 +26,49 @@ let
           die "Running system and boot profile must stay at $current"
       }
       check_base
-      available=$(df --output=avail -BM /nix/store | tail -1 | tr -d M)
-      (( available > 4096 )) || die "Need over 4 GiB free on the system disk"
+      active=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
+      check_history() {
+        # Weekly upgrades may be ahead of the checked-out development branch.
+        git merge-base --is-ancestor "$active" "$1" || die "Rebase onto deployed revision $active before deploying"
+        local merges
+        merges=$(git rev-list --merges -1 "$active..$1")
+        [[ -z $merges ]] || die "Rebase the candidate without merge commits"
+      }
+      check_space() {
+        local available
+        available=$(df --output=avail -BM /nix/store | tail -1 | tr -d M)
+        (( available > 4096 )) || die "Need over 4 GiB free on the system disk"
+      }
+      check_space
 
-      if [[ ''${1:-} == --incoming ]]; then
-        # Fast-forward and select the requested commit under the activation lock.
-        incoming=$2
-        shift 2
-        ref=refs/workbench/incoming/$incoming
-        [[ $(git rev-parse "$ref") == "$incoming" ]] || die "Missing incoming revision"
-        changes=$(git status --porcelain --untracked-files=normal)
-        [[ -z $changes ]] || die "Commit or stash guest changes before deploying"
-        git merge-base --is-ancestor HEAD "$incoming" || die "Guest has unpublished commits; reconcile first"
-        git merge --ff-only --no-overwrite-ignore "$incoming"
-        git update-ref -d "$ref" "$incoming"
-      elif [[ ''${1:-} == --upgrade ]]; then
+      if [[ ''${1:-} == --upgrade ]]; then
         shift
-        # Updating from the active revision leaves unpublished work untouched.
-        revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
+        # Borrow Git objects instead of copying the workspace's entire history.
         tmp=$(mktemp -d)
-        git clone -q --no-checkout --no-local ${repo} "$tmp"
+        git clone -q --shared --no-checkout ${repo} "$tmp"
         cd "$tmp"
-        git checkout -q --detach "$revision"
+        git checkout -q --detach "$active"
         nix flake update nixpkgs
         if git diff --quiet -- flake.lock; then exit 0; fi
         git -c user.name=workbench -c user.email=workbench@localhost commit -m 'chore: refresh nixpkgs' -- flake.lock
+        check_space
       fi
 
       changes=$(git status --porcelain --untracked-files=normal)
       [[ -z $changes ]] || die "Commit or stash workspace changes before deploying"
-      rev=$(git rev-parse HEAD)
-      [[ $rev == "''${incoming:-$rev}" ]] || die "Guest revision changed; refusing to activate"
+      if [[ ''${1:-} == --incoming ]]; then
+        rev=$2
+        shift 2
+        ref=refs/workbench/incoming/$rev
+        [[ $(git rev-parse "$ref") == "$rev" ]] || die "Missing incoming revision"
+        check_history "$rev"
+        git merge-base --is-ancestor HEAD "$rev" || die "Guest has unpublished commits; reconcile first"
+        git merge --ff-only --no-overwrite-ignore "$rev"
+        git update-ref -d "$ref" "$rev"
+      else
+        rev=$(git rev-parse HEAD)
+        check_history "$rev"
+      fi
       tag=refs/tags/workbench/$rev
       result=/run/workbench-deploy-result
       trap 'rm -f -- "$result"' EXIT
@@ -65,6 +77,7 @@ let
         "git+file://$PWD?rev=$rev#nixosConfigurations.agent-workbench.config.system.build.toplevel"
       candidate=$(readlink -f "$result")
       check_base
+      [[ $(git rev-parse HEAD) == "$rev" ]] || die "HEAD changed during build"
       # Fetching the exact commit also pins it when the source is a temporary clone.
       git -C ${repo} fetch --no-tags --no-write-fetch-head "$PWD" "$rev:$tag"
 

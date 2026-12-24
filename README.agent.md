@@ -36,6 +36,20 @@ All five named parameters are required; the values above are examples. The scrip
 
 Connect from the host or forward via the host SSH jump. Compare the Ed25519 fingerprint with the one printed above the login prompt in Hyper-V VMConnect. In the guest run `tailscale up --hostname=agent-workbench` and approve its dedicated identity. Use `ssh root@agent-workbench` from the laptop once the tailnet allows SSH. Check `findmnt /data`, `btrfs subvolume list /data`, `snapper -c state list`, `systemctl --failed` and `nixos-version --configuration-revision` before relying on this installation.
 
+## Linear Git history
+
+Follow [RoleModel's development workflow](https://github.com/RoleModel/BestPractices/blob/master/git/development-workflow.md), using `main` as the release branch. Develop on a short-lived branch, prepare logical commits before review, then append review fixes. After review, rebase onto the updated main, squash related work in progress, verify the final commits, and integrate with `git merge --ff-only <branch>`. Consider `git config --local merge.ff only` and `git config --local pull.ff only` in each clone. Do not rewrite already deployed or shared history; fix it with new commits. Deployment does not publish to GitHub.
+
+A weekly update can advance the running revision without moving the workspace. The next deployment must descend from both the guest checkout (for incoming changes) and the active system, with no new merge commits. To bring the live commit to the laptop, fetch its tag from the guest. For example, in a clean checkout with a private guest history:
+
+```sh
+live=$(ssh root@agent-workbench nixos-version --configuration-revision)
+git fetch ssh://root@agent-workbench/data/workspace "refs/tags/workbench/$live"
+git log --oneline --left-right HEAD...FETCH_HEAD
+```
+
+Inspect the commits before integrating. Fast-forward if possible; otherwise rebase only unpublished changes. If the guest has a separate line of work, reconcile that first. A merge-free history is not a reason to force-push private guest commits to a public remote.
+
 ## Deploy and undo
 
 Keep the working repository in `/data/workspace`, application data in `/data/state` and instance secrets outside Git in `/etc/secrets` (root-only, keep an independent copy). Do not include secrets in flake inputs. Deploy application binaries from the Nix store, not from the editable checkout. A service depending on state must require the `/data` mount.
@@ -61,7 +75,7 @@ This sends commits to a temporary Git ref, not GitHub. The guest's installed `de
 
 The command waits, but replacing the calling application interrupts its wait. On restart, compare the active revision **and** `readlink -f /run/current-system` with the expected commit and `readlink -f /nix/var/nix/profiles/system` respectively. Check the journal before retrying. Do not wait for deployment completion in a service startup hook that blocks activation.
 
-If testing left the running system different from the boot profile, resolve that difference before another deployment. Reboot to return to the boot default, or choose a known-good generation in GRUB. Persist a verified running generation with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback --no-reexec` only when the immediately preceding profile generation is the one you want. Rollback does not move Git HEAD, reverse external actions or restore data.
+If testing left the running system different from the boot profile, resolve that difference before another deployment. Reboot to return to the boot default, or choose a known-good generation in GRUB. If promotion was interrupted, matching profile and running paths alone do not prove GRUB was updated. Persist a verified running generation again with `nixos-rebuild boot --store-path "$(readlink -f /run/current-system)"`. Use `nixos-rebuild switch --rollback --no-reexec` only when the immediately preceding profile generation is the one you want. Rollback does not move Git HEAD, reverse external actions or restore data.
 
 Before incompatible migrations, stop all writers and use `snapper -c state create --description 'before migration' --print-number`. Inspect `/data/state/.snapshots/NUMBER/snapshot` before explicitly restoring files with the app stopped. Keep database, WAL and sidecars together. Prevent older binaries starting automatically against incompatible data.
 
