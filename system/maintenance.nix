@@ -43,6 +43,11 @@ let
 
       if [[ ''${1:-} == --upgrade ]]; then
         shift
+        # Do not fork deployed history after a rollback or a pending local commit.
+        if ! git merge-base --is-ancestor HEAD "$active"; then
+          echo "Skipping update: reconcile the workspace with $active first" >&2
+          exit 0
+        fi
         # Borrow Git objects instead of copying the workspace's entire history.
         tmp=$(mktemp -d)
         git clone -q --shared --no-checkout ${repo} "$tmp"

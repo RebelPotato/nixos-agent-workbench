@@ -40,6 +40,7 @@ git -C "$seed/workspace" tag "workbench/$rev"
 (cd "$seed/workspace" && nix build --no-update-lock-file --out-link "$work/image" .#default)
 
 mkdir -- "$out"
+out=$(realpath -e -- "$out")
 cp --sparse=always "$work"/image/*.vhdx "$out/system.vhdx"
 chmod u+w "$out/system.vhdx"
 files=(system.vhdx)
