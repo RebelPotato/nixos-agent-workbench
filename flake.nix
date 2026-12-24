@@ -27,7 +27,10 @@
         packages = with pkgs; [
           btrfs-progs
           gitMinimal
+          openssh
           qemu-utils
+          shellcheck
+          util-linux
         ];
       };
       formatter.${system} = pkgs.nixfmt;

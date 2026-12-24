@@ -6,54 +6,26 @@ One Hyper-V guest for developing one persistent application. Git describes the w
 
 Use a clean Git clone with flakes enabled and a Nix builder with KVM. `nix build` makes **only** a fresh 16 GiB dynamic system VHDX (EFI and ext4) with the upstream Hyper-V image module. It never partitions disks on the target. This replaces a destructive installation step such as disko. Keep an official minimal NixOS ISO for emergency repairs. The ISO alone is not an offline copy of this system.
 
-```sh
-nix flake check --no-build --no-update-lock-file
-nix build --no-update-lock-file
-ls -lh result/*.vhdx
-```
-
-### First installation only: create the data disk
-
-On the builder, use `nix develop` for Git, Btrfs tools and qemu-img. Set `PUBKEY` to your **public** SSH key. Work on a Linux filesystem, not a Windows mount, to preserve file ownership. Root access to the guest is equivalent to permission to deploy its operating system. Keep this disk private.
+From the repository root, pick a **new** private output directory. The first install needs an Ed25519 public key. The script packages only the selected Git history and public key, without sudo. It uses a Linux user namespace to create the Btrfs image. Use a Linux filesystem for /tmp, even on WSL.
 
 ```sh
-set -eu
-build=$(mktemp -d)
-mkdir -p "$build/seed/ssh" "$build/seed/state/.snapshots"
-# Accept a single Ed25519 public key. Do not copy comments or private key files.
-awk 'NR != 1 || $1 != "ssh-ed25519" || NF < 2 { exit 1 } { print $1, $2 } END { if (NR != 1) exit 1 }' "$PUBKEY" > "$build/seed/ssh/root"
-ssh-keygen -lf "$build/seed/ssh/root"
-git clone --no-local . "$build/seed/workspace"
-git -C "$build/seed/workspace" remote remove origin
-rev=$(git rev-parse HEAD)
-test "$rev" = "$(git -C "$build/seed/workspace" rev-parse HEAD)"
-git -C "$build/seed/workspace" tag "workbench/$rev" "$rev" || test "$(git -C "$build/seed/workspace" rev-parse "workbench/$rev")" = "$rev"
-chmod 700 "$build/seed/state" "$build/seed/state/.snapshots"
-sudo chown -R root:root "$build/seed"
-sudo chmod 755 "$build/seed" "$build/seed/ssh"
-sudo chmod 600 "$build/seed/ssh/root"
-truncate -s 8G "$build/data.raw"
-sudo "$(command -v mkfs.btrfs)" -L workbench-data --subvol rw:state --subvol rw:state/.snapshots -r "$build/seed" "$build/data.raw"
-qemu-img convert -f raw -O vhdx -o subformat=dynamic "$build/data.raw" "$build/data.vhdx"
-echo "$build/data.vhdx"
+nix develop --no-update-lock-file -c bash scripts/build-images.sh ../workbench-install ~/.ssh/id_ed25519.pub
 ```
 
-Use the same committed revision for both disks. Copy the VHDX files to a new directory on the host, not over existing disks. Restrict the directory to the owner, Administrators and SYSTEM before attaching the disks. Verify Hyper-V grants the VM access when attaching them. Only the seed contains instance-specific material. An independent backup should include unpublished Git history, not only a public remote.
+This creates system.vhdx, data.vhdx, REVISION and SHA256SUMS. The data disk contains a private clone including Git history, not just published files. For **reinstallation**, omit the public key and use a different output directory: only system.vhdx and its metadata are generated. Never replace an existing data disk with a fresh seed.
 
 ## Hyper-V
 
-Enable Hyper-V in a maintenance window. Existing gateway interfaces and Internet Connection Sharing must not be rebound to an external switch. Use the internal Default Switch if available, after checking that its subnet does not conflict with the host LAN. The following is for a new VM on an elevated PowerShell prompt, with both files already staged:
+Enable Hyper-V in a maintenance window. Keep the host's existing gateway interfaces and Internet Connection Sharing intact. Use an internal switch with DHCP and NAT, e.g. the Default Switch after checking its subnet. Create a private directory on the Windows host (default `D:\agent-workbench`) restricted to the owner, Administrators and SYSTEM. Copy the contents of the first-install directory and `scripts/install.ps1` there over a trusted channel. Do not copy over a running installation.
+
+From that directory in elevated Windows PowerShell:
 
 ```powershell
-$name = 'agent-workbench'
-$dir = 'D:\agent-workbench'
-New-VM -Name $name -Generation 2 -MemoryStartupBytes 2GB -VHDPath "$dir\system.vhdx" -SwitchName 'Default Switch' -Path $dir
-Set-VM -Name $name -ProcessorCount 2 -AutomaticCheckpointsEnabled $false -AutomaticStartAction Start -AutomaticStopAction ShutDown
-Set-VMFirmware -VMName $name -EnableSecureBoot Off
-Add-VMHardDiskDrive -VMName $name -Path "$dir\data.vhdx"
-Start-VM $name
-Get-VMNetworkAdapter $name | Select-Object -ExpandProperty IPAddresses
+.\install.ps1 -Directory $PWD -WhatIf  # verify both checksums without creating a VM
+.\install.ps1 -Directory $PWD          # optionally specify -SwitchName
 ```
+
+The script only creates a new VM. If setup stops partway through, inspect it in Hyper-V Manager before proceeding. It never removes a VM or enables Windows features. For OS-only recovery, attach the replacement system disk manually with the VM stopped.
 
 Connect from the host or forward via the host SSH jump. Compare the Ed25519 fingerprint with the one printed above the login prompt in Hyper-V VMConnect. In the guest run `tailscale up --hostname=agent-workbench` and approve its dedicated identity. Use `ssh root@agent-workbench` from the laptop once the tailnet allows SSH. Check `findmnt /data`, `btrfs subvolume list /data`, `snapper -c state list`, `systemctl --failed` and `nixos-version --configuration-revision` before relying on this installation.
 
@@ -69,6 +41,14 @@ journalctl -u workbench-deploy  # also works after the caller is replaced
 nixos-version --configuration-revision
 nixos-rebuild list-generations
 ```
+
+From the laptop, a clean checkout can send its current HEAD to a running guest with Git and OpenSSH. Use an SSH alias for custom ports or jump hosts:
+
+```sh
+bash scripts/deploy.sh root@agent-workbench  # append --offline for a warm store
+```
+
+This sends commits to a temporary Git ref, not GitHub. The guest's installed `deploy --incoming COMMIT` checks the workspace under the lock and fast-forwards only. It refuses uncommitted changes and divergent histories; fetch and reconcile them yourself. A failed deployment leaves the new source available for repair. A system rollback does not undo the fast-forward. For a guest built before `deploy` existed, first update its checkout manually and run `nixos-rebuild switch --flake /data/workspace#agent-workbench --no-update-lock-file`.
 
 `deploy` always uses the clean HEAD of `/data/workspace`, regardless of the caller's directory. A transient systemd service takes the deployment lock, builds that exact commit with the locked inputs, tags it as `workbench/<commit>` and activates the result temporarily. It promotes that same store path to the boot default only if the revision matches, SSH and Tailscale services are active, and no systemd units have failed. On failure it attempts to restore the previous system. These are local checks, not a remote connectivity or application readiness test. Check a second SSH connection after networking changes.
 

@@ -29,7 +29,18 @@ let
       available=$(df --output=avail -BM /nix/store | tail -1 | tr -d M)
       (( available > 4096 )) || die "Need over 4 GiB free on the system disk"
 
-      if [[ ''${1:-} == --upgrade ]]; then
+      if [[ ''${1:-} == --incoming ]]; then
+        # Fast-forward and select the requested commit under the activation lock.
+        incoming=$2
+        shift 2
+        ref=refs/workbench/incoming/$incoming
+        [[ $(git rev-parse "$ref") == "$incoming" ]] || die "Missing incoming revision"
+        changes=$(git status --porcelain --untracked-files=normal)
+        [[ -z $changes ]] || die "Commit or stash guest changes before deploying"
+        git merge-base --is-ancestor HEAD "$incoming" || die "Guest has unpublished commits; reconcile first"
+        git merge --ff-only --no-overwrite-ignore "$incoming"
+        git update-ref -d "$ref" "$incoming"
+      elif [[ ''${1:-} == --upgrade ]]; then
         shift
         # Updating from the active revision leaves unpublished work untouched.
         revision=$(/run/current-system/sw/bin/nixos-version --configuration-revision)
@@ -45,6 +56,7 @@ let
       changes=$(git status --porcelain --untracked-files=normal)
       [[ -z $changes ]] || die "Commit or stash workspace changes before deploying"
       rev=$(git rev-parse HEAD)
+      [[ $rev == "''${incoming:-$rev}" ]] || die "Guest revision changed; refusing to activate"
       tag=refs/tags/workbench/$rev
       result=/run/workbench-deploy-result
       trap 'rm -f -- "$result"' EXIT
@@ -81,14 +93,19 @@ let
     name = "deploy";
     runtimeInputs = [ pkgs.systemd ];
     text = ''
+      args=()
+      if [[ ''${1:-} == --incoming && ''${2:-} =~ ^[0-9a-f]{40}$ ]]; then
+        args=(--incoming "$2")
+        shift 2
+      fi
       if (( $# > 1 )) || [[ $# == 1 && $1 != --offline ]]; then
-        echo 'Usage: deploy [--offline]' >&2
+        echo 'Usage: deploy [--incoming COMMIT] [--offline]' >&2
         exit 2
       fi
       # Only the waiting client belongs to the service being replaced.
       exec systemd-run --wait --collect --unit=workbench-deploy \
         --property=PrivateTmp=yes --property=RequiresMountsFor=/data \
-        ${pkgs.lib.getExe worker} "$@"
+        ${pkgs.lib.getExe worker} "''${args[@]}" "$@"
     '';
   };
 in
